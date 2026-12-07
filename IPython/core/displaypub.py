@@ -21,6 +21,7 @@ from traitlets.config.configurable import Configurable
 from traitlets import List
 
 # This used to be defined here - it is imported for backwards compatibility
+from .cellcontext import current_cell_context
 from .display_functions import publish_display_data
 from .history import HistoryOutput
 
@@ -147,17 +148,21 @@ class DisplayPublisher(Configurable):
         if self.shell is not None:
             handlers = getattr(self.shell, "mime_renderers", {})
 
-        outputs = self.shell.history_manager.outputs
+        # Private cells still publish/render their display data below, but
+        # the payload must not be archived in HistoryManager.outputs.
+        ctx = current_cell_context.get()
+        if ctx is None or not ctx.private:
+            outputs = self.shell.history_manager.outputs
 
-        target_execution_count = self.shell.execution_count - 1
-        if self._in_post_execute:
-            # We're in post_execute, so this is likely a matplotlib flush
-            # Use execution_count - 1 to associate with the cell that created the plot
             target_execution_count = self.shell.execution_count - 1
+            if self._in_post_execute:
+                # We're in post_execute, so this is likely a matplotlib flush
+                # Use execution_count - 1 to associate with the cell that created the plot
+                target_execution_count = self.shell.execution_count - 1
 
-        outputs[target_execution_count].append(
-            HistoryOutput(output_type="display_data", bundle=data)
-        )
+            outputs[target_execution_count].append(
+                HistoryOutput(output_type="display_data", bundle=data)
+            )
 
         for mime, handler in handlers.items():
             if mime in data:

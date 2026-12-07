@@ -16,6 +16,7 @@ from traitlets.config.configurable import Configurable
 from traitlets import Instance, Float
 from warnings import warn
 
+from .cellcontext import current_cell_context
 from .history import HistoryOutput
 
 # TODO: Move the various attributes (cache_size, [others now moved]). Some
@@ -87,6 +88,13 @@ class DisplayHook(Configurable):
     def quiet(self):
         """Should we silence the display hook because of ';'?"""
         # do not print output if input ends in ';'
+        ctx = current_cell_context.get()
+        if ctx is not None and ctx.private:
+            # For a private cell the semicolon decision must use only this
+            # cell's own code.  Falling back to the tail of
+            # ``input_hist_parsed`` would read the last *recorded* cell,
+            # which may belong to an earlier or interleaved public call.
+            return self.semicolon_at_end_of_expression(ctx.echo_code or "")
 
         try:
             cell = self.shell.history_manager.input_hist_parsed[-1]
@@ -209,6 +217,12 @@ class DisplayHook(Configurable):
 
     def update_user_ns(self, result):
         """Update user_ns with various things like _, __, _1, etc."""
+        ctx = current_cell_context.get()
+        if ctx is not None and ctx.private:
+            # Private expression values are shown and returned in the
+            # ExecutionResult, but must not become ``_``/``__``/``___`` or
+            # ``_N``/``Out[N]`` history aliases.
+            return
 
         # Avoid recursive reference when displaying _oh/Out
         if self.cache_size and result is not self.shell.user_ns['_oh']:
@@ -244,11 +258,23 @@ class DisplayHook(Configurable):
                 self.shell.user_ns['_oh'][self.prompt_count] = result
 
     def fill_exec_result(self, result):
-        if self.exec_result is not None:
+        ctx = current_cell_context.get()
+        if ctx is not None and ctx.result is not None:
+            # Route to the owning cell's result.  With interleaved async
+            # cells the shared ``exec_result`` attribute may already point
+            # at (or have been reset by) another cell.
+            ctx.result.result = result
+        elif self.exec_result is not None:
             self.exec_result.result = result
 
     def log_output(self, format_dict):
         """Log the output."""
+        ctx = current_cell_context.get()
+        if ctx is not None and ctx.private:
+            # The value has already been rendered to the user; do not append
+            # it to HistoryManager.outputs/output_hist_reprs or write it to
+            # an active output log.
+            return
         self.shell.history_manager.outputs[self.prompt_count].append(
             HistoryOutput(output_type="execute_result", bundle=format_dict)
         )
