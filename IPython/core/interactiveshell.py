@@ -3415,86 +3415,109 @@ class InteractiveShell(SingletonConfigurable):
         if "get_ipython().run_line_magic(" in cell and "paste" in cell:
             store_history = False
 
-        # Store raw and processed history
+        # Store raw and processed history.  The SQLite row is held in flight
+        # until the cell completes (see finalize_cell_history below), so an
+        # independent reader never observes a cell parked on an await or one
+        # whose ExecutionResult is not settled yet.
+        history_inflight = False
         if store_history:
             assert self.history_manager is not None
-            self.history_manager.store_inputs(execution_count, cell, raw_cell)
+            self.history_manager.store_inputs(
+                execution_count, cell, raw_cell, inflight=True
+            )
+            history_inflight = True
         if not silent and not private:
             self.logger.log(cell, raw_cell)
 
-        # Display the exception if input processing failed.
-        if preprocessing_exc_tuple is not None:
-            self.showtraceback(preprocessing_exc_tuple)
-            return error_before_exec(preprocessing_exc_tuple[1])
+        try:
+            # Display the exception if input processing failed.
+            if preprocessing_exc_tuple is not None:
+                self.showtraceback(preprocessing_exc_tuple)
+                return error_before_exec(preprocessing_exc_tuple[1])
 
-        # Our own compiler remembers the __future__ environment. If we want to
-        # run code with a separate __future__ environment, use the default
-        # compiler
-        compiler = self.compile if shell_futures else self.compiler_class()
+            # Our own compiler remembers the __future__ environment. If we want to
+            # run code with a separate __future__ environment, use the default
+            # compiler
+            compiler = self.compile if shell_futures else self.compiler_class()
 
-        # Bind this cell's routing/attribution context for the duration of
-        # compilation and execution.  The display hook, display publisher and
-        # stream tee consult it; the context variable is task-local, so
-        # interleaved async cells cannot attribute output to one another.
-        cell_context = CellExecutionContext(
-            result, private=private, echo_code=cell
-        )
-        with cell_execution_context(cell_context):
-            with self.builtin_trap:
-                cell_name = compiler.cache(cell, execution_count, raw_code=raw_cell)
+            # Bind this cell's routing/attribution context for the duration of
+            # compilation and execution.  The display hook, display publisher and
+            # stream tee consult it; the context variable is task-local, so
+            # interleaved async cells cannot attribute output to one another.
+            cell_context = CellExecutionContext(result, private=private, echo_code=cell)
+            with cell_execution_context(cell_context):
+                with self.builtin_trap:
+                    cell_name = compiler.cache(cell, execution_count, raw_code=raw_cell)
 
-                with self.display_trap:
-                    # Compile to bytecode
-                    try:
-                        code_ast = compiler.ast_parse(cell, filename=cell_name)
-                    except self.custom_exceptions as e:
-                        etype, value, tb = sys.exc_info()
-                        self.CustomTB(etype, value, tb)
-                        return error_before_exec(e)
-                    except IndentationError as e:
-                        self.showindentationerror()
-                        return error_before_exec(e)
-                    except (OverflowError, SyntaxError, ValueError, TypeError,
-                            MemoryError) as e:
-                        self.showsyntaxerror()
-                        return error_before_exec(e)
+                    with self.display_trap:
+                        # Compile to bytecode
+                        try:
+                            code_ast = compiler.ast_parse(cell, filename=cell_name)
+                        except self.custom_exceptions as e:
+                            etype, value, tb = sys.exc_info()
+                            self.CustomTB(etype, value, tb)
+                            return error_before_exec(e)
+                        except IndentationError as e:
+                            self.showindentationerror()
+                            return error_before_exec(e)
+                        except (
+                            OverflowError,
+                            SyntaxError,
+                            ValueError,
+                            TypeError,
+                            MemoryError,
+                        ) as e:
+                            self.showsyntaxerror()
+                            return error_before_exec(e)
 
-                    # Apply AST transformations
-                    try:
-                        code_ast = self.transform_ast(code_ast)
-                    except InputRejected as e:
-                        self.showtraceback()
-                        return error_before_exec(e)
+                        # Apply AST transformations
+                        try:
+                            code_ast = self.transform_ast(code_ast)
+                        except InputRejected as e:
+                            self.showtraceback()
+                            return error_before_exec(e)
 
-                    # Give the displayhook a reference to our ExecutionResult so it
-                    # can fill in the output value.
-                    self.displayhook.exec_result = result
+                        # Give the displayhook a reference to our ExecutionResult so it
+                        # can fill in the output value.
+                        self.displayhook.exec_result = result
 
-                    # Execute the user code
-                    interactivity = "none" if silent else self.ast_node_interactivity
+                        # Execute the user code
+                        interactivity = (
+                            "none" if silent else self.ast_node_interactivity
+                        )
 
-                    has_raised = await self.run_ast_nodes(code_ast.body, cell_name,
-                           interactivity=interactivity, compiler=compiler, result=result)
+                        has_raised = await self.run_ast_nodes(
+                            code_ast.body,
+                            cell_name,
+                            interactivity=interactivity,
+                            compiler=compiler,
+                            result=result,
+                        )
 
-                    self.last_execution_succeeded = not has_raised
-                    self.last_execution_result = result
+                        self.last_execution_succeeded = not has_raised
+                        self.last_execution_result = result
 
-                    # Reset this so later displayed values do not modify the
-                    # ExecutionResult
-                    self.displayhook.exec_result = None
+                        # Reset this so later displayed values do not modify the
+                        # ExecutionResult
+                        self.displayhook.exec_result = None
 
-        if store_history:
-            assert self.history_manager is not None
-            # Write output to the database. Does nothing unless
-            # history output logging is enabled.
-            self.history_manager.store_output(execution_count)
-            if result.error_in_exec:
-                # Store formatted traceback and error details
-                self.history_manager.exceptions[
-                    execution_count
-                ] = self._format_exception_for_storage(result.error_in_exec)
+            if store_history:
+                assert self.history_manager is not None
+                if result.error_in_exec:
+                    # Store formatted traceback and error details
+                    self.history_manager.exceptions[execution_count] = (
+                        self._format_exception_for_storage(result.error_in_exec)
+                    )
 
-        return result
+            return result
+        finally:
+            if history_inflight:
+                assert self.history_manager is not None
+                # The cell has reached a terminal state (a result, an
+                # execution error, or an error raised before execution): its
+                # input row, and its output row when db_log_output is enabled,
+                # now become visible to other SQLite connections together.
+                self.history_manager.finalize_cell_history(execution_count)
 
     def _format_exception_for_storage(
         self, exception, filename=None, running_compiled_code=False

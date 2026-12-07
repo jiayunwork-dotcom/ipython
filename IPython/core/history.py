@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import datetime
+import fnmatch
 import re
 
 
@@ -678,6 +679,11 @@ class HistoryManager(HistoryAccessor):
         super().__init__(shell=shell, config=config, **traits)
         self.db_input_cache_lock = threading.Lock()
         self.db_output_cache_lock = threading.Lock()
+        # Cells whose input has been archived in memory but whose execution
+        # has not finished yet.  Their rows must not become visible to other
+        # SQLite readers until the cell completes, so they are held here,
+        # keyed by execution (line) number, rather than in db_input_cache.
+        self.db_input_inflight: dict[int, tuple[int, str, str]] = {}
 
         try:
             self.new_session()
@@ -733,7 +739,30 @@ class HistoryManager(HistoryAccessor):
             self.session_number = cur.lastrowid
 
     def end_session(self) -> None:
-        """Close the database session, filling in the end time and line count."""
+        """Close the database session, filling in the end time and line count.
+
+        A cell whose input was archived but which has not finished executing
+        yet has no complete row to write; ending the session while it is in
+        flight would strand its (session, line) number.  In that case a
+        :class:`RuntimeError` is raised and the session is left open so the
+        caller can retry once the cell has completed.
+
+        If writing the remaining cache fails because the database is busy or
+        locked, the :class:`sqlite3.OperationalError` propagates and the
+        session is likewise left open for a retry.
+        """
+        # Only a real SQLite backend has rows and (session, line) numbers to
+        # protect; disabled history (DummyDB) keeps its historical behaviour
+        # and never blocks end_session().
+        if self.enabled:
+            with self.db_input_cache_lock:
+                inflight_lines = sorted(self.db_input_inflight)
+            if inflight_lines:
+                raise RuntimeError(
+                    "Cannot end history session %s: cell(s) on line(s) %s have "
+                    "not finished executing and have no complete history row yet"
+                    % (self.session_number, inflight_lines)
+                )
         self.writeout_cache()
         with self.db:
             self.db.execute(
@@ -809,6 +838,28 @@ class HistoryManager(HistoryAccessor):
 
         return super(HistoryManager, self).get_session_info(session=session)
 
+    def _inflight_entries(
+        self, raw: bool = True, output: bool = False
+    ) -> list[tuple[int, int, InOrInOut]]:
+        """Rows of the current session whose cells have not finished yet.
+
+        These are deliberately absent from the SQLite database (an
+        independent :class:`HistoryAccessor` must not observe them), but the
+        shell's own history queries still see them through the in-memory
+        history, so magics such as ``%rerun`` and completion behave as if the
+        cell were already archived.
+        """
+        with self.db_input_cache_lock:
+            inflight = list(self.db_input_inflight.values())
+        entries: list[tuple[int, int, InOrInOut]] = []
+        for line_num, source, source_raw in inflight:
+            text = source_raw if raw else source
+            if output:
+                entries.append((self.session_number, line_num, (text, None)))
+            else:
+                entries.append((self.session_number, line_num, text))
+        return entries
+
     @catch_corrupt_db
     def get_tail(
         self,
@@ -842,14 +893,22 @@ class HistoryManager(HistoryAccessor):
         self.writeout_cache()
         if not include_latest:
             n += 1
+        # In-flight cells are not in SQLite yet, but they belong to this
+        # session, so merge them with the stored rows before ordering by
+        # line number.  An interleaved cell may overtake a parked one, so the
+        # merge is sorted rather than concatenated.
+        inflight = self._inflight_entries(raw=raw, output=output)
         # cursor/line/entry
-        this_cur = list(
+        stored_current = list(
             self._run_sql(
                 "WHERE session == ? ORDER BY line DESC LIMIT ?  ",
                 (self.session_number, n),
                 raw=raw,
                 output=output,
             )
+        )
+        this_cur = sorted(
+            inflight + stored_current, key=lambda row: row[1], reverse=True
         )
         other_cur = list(
             self._run_sql(
@@ -935,11 +994,75 @@ class HistoryManager(HistoryAccessor):
             return self._get_range_session(start, stop, raw, output)
         return super(HistoryManager, self).get_range(session, start, stop, raw, output)
 
+    @catch_corrupt_db
+    def search(
+        self,
+        pattern: str = "*",
+        raw: bool = True,
+        search_raw: bool = True,
+        output: bool = False,
+        n: Optional[int] = None,
+        unique: bool = False,
+    ) -> Iterable[tuple[int, int, InOrInOut]]:
+        """Search the history, including cells still in flight.
+
+        Rows held until a cell completes are absent from SQLite, but the
+        shell's own searches must still find them through the in-memory
+        history; an independent :class:`HistoryAccessor` never sees them.
+        See :meth:`HistoryAccessor.search` for the parameter descriptions.
+        """
+        inflight = self._inflight_entries(raw=raw, output=output)
+        if not inflight:
+            return super().search(
+                pattern,
+                raw=raw,
+                search_raw=search_raw,
+                output=output,
+                n=n,
+                unique=unique,
+            )
+
+        def _matches(row: tuple[int, int, InOrInOut]) -> bool:
+            text: str = row[2][0] if output else typing.cast(str, row[2])
+            return fnmatch.fnmatch(text, pattern)
+
+        matched_inflight = [row for row in inflight if _matches(row)]
+        stored = list(
+            super().search(
+                pattern,
+                raw=raw,
+                search_raw=search_raw,
+                output=output,
+                n=None,
+                unique=False,
+            )
+        )
+        if unique:
+            seen: set = set()
+            combined: list[tuple[int, int, InOrInOut]] = []
+            for row in matched_inflight + stored:
+                text = row[2][0] if output else row[2]
+                if text in seen:
+                    continue
+                seen.add(text)
+                combined.append(row)
+            rows = combined
+        else:
+            rows = matched_inflight + stored
+        if n is not None:
+            rows = rows[-n:]
+        return rows
+
     ## ----------------------------
     ## Methods for storing history:
     ## ----------------------------
     def store_inputs(
-        self, line_num: int, source: str, source_raw: Optional[str] = None
+        self,
+        line_num: int,
+        source: str,
+        source_raw: Optional[str] = None,
+        *,
+        inflight: bool = False,
     ) -> None:
         """Store source and raw input in history and create input cache
         variables ``_i*``.
@@ -953,6 +1076,15 @@ class HistoryManager(HistoryAccessor):
         source_raw : str, optional
             If given, this is the raw input without any IPython transformations
             applied to it.  If not given, ``source`` is used.
+        inflight : bool, keyword-only
+            When True, the input belongs to a cell that has just started
+            executing.  It is kept in the in-memory history and an in-flight
+            record but is withheld from the SQLite write cache until
+            :meth:`finalize_cell_history` is called once execution has
+            completed, so independent database readers never see a row for a
+            cell whose :class:`~IPython.core.interactiveshell.ExecutionResult`
+            is not settled yet.  The default False preserves the historical
+            behaviour of queueing the row for writing immediately.
         """
         if source_raw is None:
             source_raw = source
@@ -966,12 +1098,16 @@ class HistoryManager(HistoryAccessor):
         self.input_hist_parsed.append(source)
         self.input_hist_raw.append(source_raw)
 
+        cache_entry = (line_num, source, source_raw)
         with self.db_input_cache_lock:
-            self.db_input_cache.append((line_num, source, source_raw))
-            # Trigger to flush cache and write to DB.
-            if len(self.db_input_cache) >= self.db_cache_size:
-                if self.save_flag:
-                    self.save_flag.set()
+            if inflight:
+                self.db_input_inflight[line_num] = cache_entry
+            else:
+                self.db_input_cache.append(cache_entry)
+                # Trigger to flush cache and write to DB.
+                if len(self.db_input_cache) >= self.db_cache_size:
+                    if self.save_flag:
+                        self.save_flag.set()
 
         # update the auto _i variables
         self._iii = self._ii
@@ -986,6 +1122,48 @@ class HistoryManager(HistoryAccessor):
         if self.shell is not None:
             self.shell.push(to_main, interactive=False)
 
+    def finalize_cell_history(self, line_num: int) -> None:
+        """Move a cell's history row out of the in-flight hold once the cell
+        has finished executing.
+
+        Called from :meth:`InteractiveShell.run_cell_async` after the cell's
+        :class:`~IPython.core.interactiveshell.ExecutionResult` has settled
+        (including execution errors).  The input row, and the expression
+        output row when output logging is enabled, enter the SQLite write
+        cache together in the same locking step, so an independent reader
+        sees them atomically: output never precedes the input and, when there
+        is no output to save, the input is visible with a ``None`` output.
+
+        Parameters
+        ----------
+        line_num : int
+            The prompt number of the finished cell.
+        """
+        with self.db_input_cache_lock:
+            cache_entry = self.db_input_inflight.pop(line_num, None)
+            if cache_entry is None:
+                # Nothing held in flight (e.g. history disabled or an input
+                # that is never archived, such as exit/quit): nothing to do.
+                return
+            self.db_input_cache.append(cache_entry)
+            input_triggers_flush = len(self.db_input_cache) >= self.db_cache_size
+
+            # Acquire the output lock while still holding the input lock so
+            # the cache state seen by writeout_cache(), which takes the locks
+            # in the same order, always pairs this input with its output.
+            with self.db_output_cache_lock:
+                output_entry: Optional[tuple[int, str]] = None
+                if self.db_log_output and line_num in self.output_hist_reprs:
+                    output_entry = (line_num, self.output_hist_reprs[line_num])
+                    self.db_output_cache.append(output_entry)
+
+        # Wake the saving thread once, after both caches have been updated,
+        # so a single flush writes the input and output rows together.
+        if self.save_flag is not None and (
+            input_triggers_flush or output_entry is not None
+        ):
+            self.save_flag.set()
+
     def store_output(self, line_num: int) -> None:
         """If database output logging is enabled, this saves all the
         outputs from the indicated prompt number to the database. It's
@@ -998,7 +1176,6 @@ class HistoryManager(HistoryAccessor):
         """
         if (not self.db_log_output) or (line_num not in self.output_hist_reprs):
             return
-        lnum: int = line_num
         output = self.output_hist_reprs[line_num]
 
         with self.db_output_cache_lock:
@@ -1006,57 +1183,89 @@ class HistoryManager(HistoryAccessor):
         if self.db_cache_size <= 1 and self.save_flag is not None:
             self.save_flag.set()
 
-    def _writeout_input_cache(self, conn: sqlite3.Connection) -> None:
-        with conn:
-            for line in self.db_input_cache:
-                conn.execute(
-                    "INSERT INTO history VALUES (?, ?, ?, ?)",
-                    (self.session_number,) + line,
-                )
-
-    def _writeout_output_cache(self, conn: sqlite3.Connection) -> None:
-        with conn:
-            for line in self.db_output_cache:
-                conn.execute(
-                    "INSERT INTO output_history VALUES (?, ?, ?)",
-                    (self.session_number,) + line,
-                )
-
     @only_when_enabled
     def writeout_cache(self, conn: Optional[sqlite3.Connection] = None) -> None:
-        """Write any entries in the cache to the database."""
+        """Write any entries in the cache to the database.
+
+        Input and output rows are written in a single ``BEGIN IMMEDIATE``
+        transaction, so an independent reader never sees a partially written
+        cell.  The in-memory caches are only cleared once the transaction has
+        committed: if SQLite reports the database as busy or locked (an
+        :class:`sqlite3.OperationalError`), the exception propagates and every
+        cached row -- including rows already present in the database from an
+        earlier flush attempt -- is retained, so a later call retries them.
+        Rows already committed stay committed and are never duplicated.
+        """
         if conn is None:
             conn = self.db
 
+        # Take both caches' contents under the locks (input first, matching
+        # finalize_cell_history) so a cell finishing concurrently cannot add
+        # its output after its input has been snapshotted.
         with self.db_input_cache_lock:
-            try:
-                self._writeout_input_cache(conn)
-            except sqlite3.IntegrityError:
-                self.new_session(conn)
-                print(
-                    "ERROR! Session/line number was not unique in",
-                    "database. History logging moved to new session",
-                    self.session_number,
-                )
-                try:
-                    # Try writing to the new session. If this fails, don't
-                    # recurse
-                    self._writeout_input_cache(conn)
-                except sqlite3.IntegrityError:
-                    pass
-            finally:
-                self.db_input_cache = []
+            with self.db_output_cache_lock:
+                if not self.db_input_cache and not self.db_output_cache:
+                    return
+                input_cache = list(self.db_input_cache)
+                output_cache = list(self.db_output_cache)
 
-        with self.db_output_cache_lock:
             try:
-                self._writeout_output_cache(conn)
-            except sqlite3.IntegrityError:
-                print(
-                    "!! Session/line number for output was not unique",
-                    "in database. Output will not be stored.",
-                )
-            finally:
-                self.db_output_cache = []
+                # Acquire the write lock up front and commit everything
+                # together; on failure nothing is cleared below.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for input_line in input_cache:
+                        conn.execute(
+                            "INSERT INTO history VALUES (?, ?, ?, ?)",
+                            (self.session_number,) + input_line,
+                        )
+                    for output_line in output_cache:
+                        conn.execute(
+                            "INSERT INTO output_history VALUES (?, ?, ?)",
+                            (self.session_number,) + output_line,
+                        )
+                except sqlite3.IntegrityError:
+                    # A session/line number already exists in the database
+                    # (typically another process reused the session number).
+                    # Roll back and move the whole batch to a fresh session.
+                    conn.rollback()
+                    self.new_session(conn)
+                    print(
+                        "ERROR! Session/line number was not unique in",
+                        "database. History logging moved to new session",
+                        self.session_number,
+                    )
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        for input_line in input_cache:
+                            conn.execute(
+                                "INSERT INTO history VALUES (?, ?, ?, ?)",
+                                (self.session_number,) + input_line,
+                            )
+                        for output_line in output_cache:
+                            conn.execute(
+                                "INSERT INTO output_history VALUES (?, ?, ?)",
+                                (self.session_number,) + output_line,
+                            )
+                    except sqlite3.IntegrityError:
+                        # Give up on this batch rather than recurse forever.
+                        conn.rollback()
+                        return
+                conn.commit()
+            except BaseException:
+                # Busy/locked (or any other) failure: discard any transaction
+                # sqlite3 may still consider open and keep every cached row so
+                # a later writeout_cache() can retry the full batch.
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
+            # The transaction committed; only now drop the written entries.
+            with self.db_output_cache_lock:
+                del self.db_input_cache[: len(input_cache)]
+                del self.db_output_cache[: len(output_cache)]
 
 
 from collections.abc import Callable, Iterator
@@ -1094,6 +1303,9 @@ class HistorySavingThread(threading.Thread):
         self.history_manager = ref(history_manager)
         self.enabled = history_manager.enabled
         self.save_flag = threading.Event()
+        # Set while a flush is failing on busy/locked errors so the wait in
+        # run() uses a bounded timeout instead of blocking forever.
+        self._retry_pending = False
 
     @only_when_enabled
     def run(self) -> None:
@@ -1107,8 +1319,14 @@ class HistorySavingThread(threading.Thread):
                         str(hm().hist_file),  # type: ignore [union-attr]
                         **hm().connection_options,  # type: ignore [union-attr]
                     )
+            # When a previous flush failed on a busy/locked database, wait at
+            # most this long before retrying the retained rows, so the thread
+            # never busy-spins while another connection holds the write lock.
+            retry_interval = 0.2
             while True:
-                self.save_flag.wait()
+                self.save_flag.wait(
+                    timeout=retry_interval if self._retry_pending else None
+                )
                 with hold(self.history_manager) as hm:
                     if hm() is None:
                         self._stop_now = True
@@ -1117,7 +1335,22 @@ class HistorySavingThread(threading.Thread):
                         return
                     self.save_flag.clear()
                     if hm() is not None:
-                        hm().writeout_cache(self.db)  # type: ignore [union-attr]
+                        try:
+                            hm().writeout_cache(self.db)  # type: ignore [union-attr]
+                            self._retry_pending = False
+                        except sqlite3.OperationalError as e:
+                            # The database was busy or locked. writeout_cache()
+                            # leaves the full cache intact, so keep the thread
+                            # alive: arm a retry of the same rows after the
+                            # backoff, once the lock has been released.
+                            if not self._retry_pending:
+                                print(
+                                    "The history saving thread could not write "
+                                    "history (%s). The records are retained and "
+                                    "will be retried." % repr(e)
+                                )
+                            self._retry_pending = True
+                            self.save_flag.set()
 
         except Exception as e:
             print(

@@ -5,11 +5,14 @@
 # -----------------------------------------------------------------------------
 
 # stdlib
+import asyncio
 import io
 import gc
 import os
+import sqlite3
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -401,3 +404,578 @@ def test_calling_run_cell(hmmax2):
 
             ip.history_manager = hist_manager_ori
     assert session_number == new_session_number, ValueError(f"{session_number} != {new_session_number}")
+
+
+# -----------------------------------------------------------------------------
+# Regression tests for SQLite history visibility and locking semantics.
+#
+# An independent reader is modelled exactly as an external audit process:
+# ``HistoryAccessor(hist_file=path)`` with its own SQLite connection, calling
+# ``get_range(session=..., output=True)``.
+# -----------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def history_shell(tmp_path):
+    """Swap a fresh HistoryManager (and its own sqlite file) onto the shared
+    test shell, yielding ``(ip, hm, hist_file)`` and restoring everything
+    afterwards.
+
+    The manager uses a zero busy timeout so a write lock held by another
+    connection makes flushes fail immediately with
+    :class:`sqlite3.OperationalError`, as required by the locking tests.
+    """
+    ip = get_ipython()
+    original_hm = ip.history_manager
+    original_count = ip.execution_count
+    original_max = HistoryManager._max_inst
+    ns = ip.user_ns
+    original_aliases = {name: ns.get(name) for name in ("In", "Out", "_ih", "_oh")}
+    hist_file = tmp_path / "history_visibility.sqlite"
+    HistoryManager._max_inst = max(original_max, 10)
+    hm = HistoryManager(
+        shell=ip,
+        hist_file=hist_file,
+        connection_options={"timeout": 0, "check_same_thread": False},
+    )
+    ip.history_manager = hm
+    ns["In"] = hm.input_hist_parsed
+    ns["_ih"] = hm.input_hist_parsed
+    ns["Out"] = hm.output_hist
+    ns["_oh"] = hm.output_hist
+    ip.execution_count = 1
+    try:
+        yield ip, hm, hist_file
+    finally:
+        ip.execution_count = original_count
+        for name, value in original_aliases.items():
+            if value is not None:
+                ns[name] = value
+            else:
+                ns.pop(name, None)
+        ip.history_manager = original_hm
+        try:
+            if hm.session_number:
+                hm.end_session()
+        except (RuntimeError, sqlite3.OperationalError):
+            pass
+        if hm.save_thread is not None:
+            hm.save_thread.stop()
+        hm.db.close()
+        HistoryManager._max_inst = original_max
+        gc.collect()
+
+
+def _external_rows(hist_file, session, output=True):
+    """Query the database the way a separate audit process would."""
+    accessor = HistoryAccessor(hist_file=hist_file)
+    try:
+        return list(accessor.get_range(session=session, output=output))
+    finally:
+        accessor.db.close()
+
+
+def _write_locker(hist_file):
+    """Open another connection and hold a write lock with BEGIN IMMEDIATE."""
+    conn = sqlite3.connect(str(hist_file), timeout=0)
+    conn.execute("BEGIN IMMEDIATE")
+    return conn
+
+
+def test_run_cell_writes_history_visible_after_completion(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    # Flush explicitly so the row stays in the cache until we assert.
+    hm.save_thread.stop()
+
+    result = ip.run_cell("2 * 21", store_history=True)
+    assert result.success
+    assert result.result == 42
+
+    # Nothing is visible to an independent reader while the row is merely
+    # sitting in the cache, but once writeout_cache() returns normally every
+    # row whose cell had finished before the call is queryable.
+    assert hm.db_input_cache
+    assert _external_rows(hist_file, session) == []
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session)
+    assert rows == [(session, 1, ("2 * 21", None))]
+
+
+def test_cell_without_saved_output_has_input_and_none_output(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    ip.run_cell("plain_assignment = 1", store_history=True)
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session, output=True)
+    assert rows == [(session, 1, ("plain_assignment = 1", None))]
+
+
+def test_errored_cell_is_archived_when_execution_ends(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    result = ip.run_cell("raise RuntimeError('boom')", store_history=True)
+    assert not result.success
+    assert isinstance(result.error_in_exec, RuntimeError)
+
+    # An execution error still counts as the cell ending: its input row is
+    # written, with no output.
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session, output=True)
+    assert rows == [(session, 1, ("raise RuntimeError('boom')", None))]
+
+
+def test_syntax_error_cell_is_archived_before_execution(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    result = ip.run_cell("def f(:\n  pass", store_history=True)
+    assert not result.success
+    assert result.error_before_exec is not None
+
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session, output=True)
+    assert len(rows) == 1
+    assert rows[0][0] == session and rows[0][1] == 1
+    assert "def f(" in rows[0][2][0]
+
+
+def test_db_log_output_input_and_output_visible_together(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    hm.db_log_output = True
+    # Drive the flushes explicitly so the visibility ordering is deterministic.
+    hm.save_thread.stop()
+
+    result = ip.run_cell("6 * 7", store_history=True)
+    assert result.result == 42
+    assert hm.output_hist_reprs[1] == "42"
+
+    # Until the row leaves the cache it is absent from SQLite; once
+    # writeout_cache() returns, input and the expression output are visible
+    # together, committed in a single transaction.
+    assert hm.db_input_cache and _external_rows(hist_file, session) == []
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session, output=True)
+    assert rows == [(session, 1, ("6 * 7", "42"))]
+
+    # A later cell without output keeps a None output, never a stale row.
+    ip.run_cell("no_output = object()", store_history=True)
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session, output=True)
+    assert rows == [
+        (session, 1, ("6 * 7", "42")),
+        (session, 2, ("no_output = object()", None)),
+    ]
+
+
+def test_memory_history_and_execution_count_unchanged(history_shell):
+    ip, hm, _ = history_shell
+    ip.run_cell("first = 1", store_history=True)
+    ip.run_cell("second = 2", store_history=True)
+
+    assert hm.input_hist_raw == ["", "first = 1", "second = 2"]
+    assert hm.input_hist_parsed == ["", "first = 1", "second = 2"]
+    assert ip.execution_count == 3
+    # The in-memory lists know about the cells even before any SQLite flush.
+    assert ip.user_ns["In"][-1] == "second = 2"
+
+
+def test_parked_await_cell_hidden_until_it_finishes(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    parked_marker = "PARKED_AWAIT_MARKER"
+    other_marker = "OTHER_FINISHED_MARKER"
+
+    async def scenario():
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        ip.user_ns["_hist_ready"] = ready
+        ip.user_ns["_hist_release"] = release
+
+        parked = asyncio.create_task(
+            ip.run_cell_async(
+                f"_hist_ready.set()\nawait _hist_release.wait()\n{parked_marker!r}",
+                store_history=True,
+            )
+        )
+        await ready.wait()
+        await asyncio.sleep(0.05)
+
+        # While the first cell sits on its await, an explicit flush must not
+        # expose its row, even though other rows are already saved.
+        hm.writeout_cache()
+        assert _external_rows(hist_file, session) == []
+        assert hm.db_input_inflight, "parked cell must remain in flight"
+
+        # A second cell runs to completion and becomes visible while the first
+        # one is still parked.
+        other = await ip.run_cell_async(repr(other_marker), store_history=True)
+        assert other.success
+        hm.writeout_cache()
+        rows = _external_rows(hist_file, session, output=True)
+        assert rows == [(session, 2, (repr(other_marker), None))]
+        assert all(parked_marker not in str(row) for row in rows)
+
+        # The shell itself still sees the parked line in its memory history.
+        assert any(parked_marker in src for src in hm.input_hist_raw)
+        assert parked_marker in ip.user_ns["In"][1]
+
+        release.set()
+        result = await parked
+        assert result.success and result.result == parked_marker
+
+        # Once the ExecutionResult is settled, the row joins the cache and is
+        # visible under the original session and line numbers.
+        hm.writeout_cache()
+        rows = _external_rows(hist_file, session, output=True)
+        assert rows == [
+            (
+                session,
+                1,
+                (
+                    f"_hist_ready.set()\nawait _hist_release.wait()\n{parked_marker!r}",
+                    None,
+                ),
+            ),
+            (session, 2, (repr(other_marker), None)),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_parked_await_cell_errored_after_resume_is_archived(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    async def scenario():
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        ip.user_ns["_hist_ready2"] = ready
+        ip.user_ns["_hist_release2"] = release
+        parked = asyncio.create_task(
+            ip.run_cell_async(
+                "_hist_ready2.set()\n"
+                "await _hist_release2.wait()\n"
+                "raise ValueError('parked failure')",
+                store_history=True,
+            )
+        )
+        await ready.wait()
+        await asyncio.sleep(0.05)
+        hm.writeout_cache()
+        assert _external_rows(hist_file, session) == []
+
+        release.set()
+        result = await parked
+        assert isinstance(result.error_in_exec, ValueError)
+
+        hm.writeout_cache()
+        rows = _external_rows(hist_file, session, output=True)
+        assert len(rows) == 1
+        assert rows[0][:2] == (session, 1)
+        assert "parked failure" in rows[0][2][0]
+
+    asyncio.run(scenario())
+
+
+def test_writeout_cache_retains_rows_on_locked_database(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    # This test drives writeout_cache() itself; park the background thread so
+    # its own connection cannot be the one holding the database write lock.
+    hm.save_thread.stop()
+
+    ip.run_cell("locked_one = 1", store_history=True)
+    ip.run_cell("locked_two = 2", store_history=True)
+
+    locker = _write_locker(hist_file)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            hm.writeout_cache()
+        # The busy/locked failure keeps every pending row in the cache and no
+        # partial record leaks into the database.
+        assert [row[0] for row in hm.db_input_cache] == [1, 2]
+        assert _external_rows(hist_file, session) == []
+    finally:
+        locker.rollback()
+        locker.close()
+
+    # After the lock is released, retrying writes the retained rows...
+    hm.writeout_cache()
+    rows = _external_rows(hist_file, session)
+    assert [row[1] for row in rows] == [1, 2]
+    # ...and a further flush never duplicates them.
+    hm.writeout_cache()
+    assert len(_external_rows(hist_file, session)) == 2
+
+
+def test_background_thread_recovers_after_lock_error(history_shell):
+    from IPython.core.history import HistorySavingThread
+
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    ip.run_cell("bg_one = 1", store_history=True)
+    ip.run_cell("bg_two = 2", store_history=True)
+
+    # Park the ordinary saving thread, take the external write lock, then start
+    # a fresh saving thread whose first flush is guaranteed to hit the lock.
+    hm.save_thread.stop()
+    locker = _write_locker(hist_file)
+    thread = HistorySavingThread(hm)
+    hm.save_thread = thread
+    thread.start()
+    hm.save_flag.set()
+    try:
+        deadline = 5.0
+        while deadline > 0 and not thread._retry_pending:
+            time.sleep(0.02)
+            deadline -= 0.02
+        assert thread._retry_pending is True
+        # A busy/locked failure keeps the records for a later save.
+        assert len(hm.db_input_cache) == 2
+    finally:
+        locker.rollback()
+        locker.close()
+
+    # The thread retries by itself once unlocked and eventually writes both.
+    deadline = 5.0
+    while deadline > 0:
+        rows = _external_rows(hist_file, session)
+        if len(rows) == 2:
+            break
+        time.sleep(0.05)
+        deadline -= 0.05
+    rows = _external_rows(hist_file, session)
+    assert [row[1] for row in rows] == [1, 2]
+    assert thread._retry_pending is False
+    assert hm.db_input_cache == []
+
+
+def test_background_and_explicit_save_leave_single_row(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    ip.run_cell("single_copy = 1", store_history=True)
+    # Both the background thread and an explicit flush may try to write this
+    # row; committing twice would violate the primary key, so it must land
+    # exactly once.
+    hm.save_flag.set()
+    hm.writeout_cache()
+
+    deadline = 5.0
+    while deadline > 0 and hm.db_input_cache:
+        time.sleep(0.02)
+        deadline -= 0.02
+    rows = _external_rows(hist_file, session)
+    assert rows == [(session, 1, ("single_copy = 1", None))]
+    # Idempotent once everything is settled.
+    hm.writeout_cache()
+    assert len(_external_rows(hist_file, session)) == 1
+
+
+def test_end_session_raises_runtime_error_with_inflight_cell(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    async def scenario():
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        ip.user_ns["_hist_ready3"] = ready
+        ip.user_ns["_hist_release3"] = release
+        parked = asyncio.create_task(
+            ip.run_cell_async(
+                "_hist_ready3.set()\nawait _hist_release3.wait()",
+                store_history=True,
+            )
+        )
+        await ready.wait()
+        await asyncio.sleep(0.05)
+
+        with pytest.raises(RuntimeError):
+            hm.end_session()
+        # The session is preserved for a retry rather than being closed.
+        assert hm.session_number == session
+        assert hm.db_input_inflight
+
+        release.set()
+        await parked
+
+    asyncio.run(scenario())
+
+    # Once the cell completes, ending the session works and a reopened
+    # database still exposes every row under the original session/line number.
+    hm.end_session()
+    assert hm.session_number == 0
+    rows = _external_rows(hist_file, session)
+    assert rows == [
+        (session, 1, ("_hist_ready3.set()\nawait _hist_release3.wait()", None))
+    ]
+
+
+def test_end_session_propagates_lock_error_and_keeps_session(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+
+    # Park the background thread so only the explicit end_session() flush
+    # contends with the external write lock.
+    hm.save_thread.stop()
+
+    ip.run_cell("ending_locked = 1", store_history=True)
+    locker = _write_locker(hist_file)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            hm.end_session()
+        # Neither the rows nor the session were lost.
+        assert hm.session_number == session
+        assert len(hm.db_input_cache) == 1
+    finally:
+        locker.rollback()
+        locker.close()
+
+    # Retrying after unlock closes the session and persists the row.
+    hm.end_session()
+    assert hm.session_number == 0
+    assert _external_rows(hist_file, session) == [
+        (session, 1, ("ending_locked = 1", None))
+    ]
+
+
+def test_reopened_database_keeps_session_and_line_numbers(history_shell):
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    for source in ("a = 1", "b = 2", "c = 3"):
+        ip.run_cell(source, store_history=True)
+    hm.writeout_cache()
+
+    accessor = HistoryAccessor(hist_file=hist_file)
+    try:
+        assert accessor.get_last_session_id() == session
+        rows = list(accessor.get_range(session=session))
+        assert [(row[0], row[1]) for row in rows] == [
+            (session, 1),
+            (session, 2),
+            (session, 3),
+        ]
+    finally:
+        accessor.db.close()
+
+
+def test_rerun_magic_sees_parked_line_through_memory_history(history_shell):
+    """%rerun/%recall rely on get_tail()/search(); inflight rows must remain
+    visible to the shell's own queries even though SQLite does not have them.
+    """
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    marker = "RERUN_PARKED_MARKER"
+
+    async def scenario():
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        ip.user_ns["_hist_ready4"] = ready
+        ip.user_ns["_hist_release4"] = release
+        parked = asyncio.create_task(
+            ip.run_cell_async(
+                f"_hist_ready4.set()\nawait _hist_release4.wait()\n{marker} = 7",
+                store_history=True,
+            )
+        )
+        await ready.wait()
+        await asyncio.sleep(0.05)
+
+        # The shell-side queries still surface the unfinished line...
+        tail = [entry for _, _, entry in hm.get_tail(n=5, include_latest=True)]
+        assert any(marker in src for src in tail)
+        found = list(hm.search(f"*{marker}*"))
+        assert any(marker in row[2] for row in found)
+        # ...while an independent reader still cannot see it.
+        assert _external_rows(hist_file, session) == []
+
+        release.set()
+        await parked
+
+    asyncio.run(scenario())
+
+
+def test_history_magic_output_and_rerun_with_inflight(history_shell):
+    """The shell's own magics must keep working even though unfinished rows
+    are withheld from SQLite: ``%history -o`` reports outputs via the current
+    session's memory history, and ``%rerun`` replays the latest line.
+    """
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    hm.db_log_output = True
+
+    ip.run_cell("magic_value = 111", store_history=True)
+    ip.run_cell("magic_value", store_history=True)
+    hm.writeout_cache()
+
+    rows = list(hm.get_range_by_str("", raw=True, output=True))
+    assert (0, 1, ("magic_value = 111", None)) in rows
+    assert (0, 2, ("magic_value", "111")) in rows
+
+    # The external reader sees the same output once flushed.
+    ext = _external_rows(hist_file, session, output=True)
+    assert (session, 2, ("magic_value", "111")) in ext
+
+    # %rerun replays the most recent stored line rather than the %rerun cell.
+    ip.run_cell("%rerun", store_history=True)
+    assert ip.user_ns["magic_value"] == 111
+
+
+def test_background_flush_does_not_duplicate_committed_rows(history_shell):
+    """After a partial successful flush followed by a lock error, retrying
+    must neither lose nor duplicate the rows already committed."""
+    ip, hm, hist_file = history_shell
+    session = hm.session_number
+    hm.save_thread.stop()
+
+    # First batch writes successfully.
+    ip.run_cell("first_batch = 1", store_history=True)
+    hm.writeout_cache()
+    assert [r[1] for r in _external_rows(hist_file, session)] == [1]
+
+    # A second batch is blocked; its row is retained, the first stays put.
+    ip.run_cell("second_batch = 2", store_history=True)
+    locker = _write_locker(hist_file)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            hm.writeout_cache()
+        assert [r[1] for r in _external_rows(hist_file, session)] == [1]
+        assert [r[0] for r in hm.db_input_cache] == [2]
+    finally:
+        locker.rollback()
+        locker.close()
+
+    hm.writeout_cache()
+    assert [r[1] for r in _external_rows(hist_file, session)] == [1, 2]
+    hm.writeout_cache()
+    assert [r[1] for r in _external_rows(hist_file, session)] == [1, 2]
+
+
+def test_disabled_history_end_session_unaffected(tmp_path):
+    """History backends that never write a file keep their old behaviour:
+    end_session() must not raise even if a (empty) inflight bookkeeping
+    structure exists."""
+    ip = get_ipython()
+    original_hm = ip.history_manager
+    original_max = HistoryManager._max_inst
+    cfg = Config()
+    cfg.HistoryAccessor.enabled = False
+    HistoryManager._max_inst = max(original_max, 10)
+    hm = HistoryManager(shell=ip, config=cfg, hist_file=tmp_path / "disabled.sqlite")
+    ip.history_manager = hm
+    try:
+        result = ip.run_cell("disabled_cell = 1", store_history=True)
+        assert result.success
+        assert hm.db_input_inflight == {}
+        hm.writeout_cache()  # no-op
+        hm.end_session()  # must not raise
+    finally:
+        ip.history_manager = original_hm
+        HistoryManager._max_inst = original_max
+        gc.collect()
