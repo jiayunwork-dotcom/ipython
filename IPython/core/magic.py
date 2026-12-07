@@ -20,6 +20,7 @@ from traitlets.config.configurable import Configurable
 from . import oinspect
 from .error import UsageError
 from .inputtransformer2 import ESC_MAGIC, ESC_MAGIC2
+from .registration import current_registration_capture, registration_lock
 from ..utils.ipstruct import Struct
 from ..utils.process import arg_split
 from ..utils.text import dedent
@@ -147,6 +148,22 @@ def validate_type(magic_kind):
         raise ValueError(
             "magic_kind must be one of %s, %s given" % magic_kinds, magic_kind
         )
+
+
+class _MagicRegistration:
+    """One recorded registration of a magic name.
+
+    ``token`` is ``None`` for unmanaged registrations, otherwise the
+    :class:`~IPython.core.registration.RegistrationBatch` that owns the
+    registration.  ``stored`` is the callable placed in the effective
+    ``magics`` dispatch table (a thin wrapper for managed registrations).
+    """
+
+    __slots__ = ("token", "stored")
+
+    def __init__(self, token, stored):
+        self.token = token
+        self.stored = stored
 
 
 # The docstrings for the decorator below will be fairly similar for the two
@@ -385,6 +402,11 @@ class MagicsManager(Configurable):
             shell=shell, config=config, user_magics=user_magics, **traits
         )
         self.magics = dict(line={}, cell={})
+        # History of magic registrations, keyed by (magic_kind, magic_name).
+        # Each value is a list of _MagicRegistration, in the order the
+        # registrations took effect; the last still-valid one is the
+        # effective registration found in ``self.magics``.
+        self._magic_registrations = {}
         # Let's add the user_magics to the registry for uniformity, so *all*
         # registered magic containers can be found there.
         self.registry[user_magics.__class__.__name__] = user_magics
@@ -479,7 +501,74 @@ class MagicsManager(Configurable):
             # table of callables
             self.registry[m.__class__.__name__] = m
             for mtype in magic_kinds:
-                self.magics[mtype].update(m.magics[mtype])
+                for magic_name, func in m.magics[mtype].items():
+                    self._record_magic_registration(mtype, magic_name, func, None)
+
+    def _record_magic_registration(self, magic_kind, magic_name, stored, token):
+        """Record a magic registration and make it effective.
+
+        Appends the registration to the history for ``(magic_kind,
+        magic_name)`` and updates the effective ``magics`` dispatch table.
+        ``token`` is ``None`` for unmanaged registrations, otherwise the
+        :class:`~IPython.core.registration.RegistrationBatch` owning it.
+        """
+        kinds = magic_kinds if magic_kind == "line_cell" else (magic_kind,)
+        with registration_lock:
+            for kind in kinds:
+                entries = self._magic_registrations.setdefault((kind, magic_name), [])
+                entries.append(_MagicRegistration(token, stored))
+                self.magics[kind][magic_name] = stored
+
+    def _apply_magic_registration(self, func, magic_kind, magic_name, token):
+        """Apply a function registration, owned by ``token`` if managed.
+
+        Managed registrations are wrapped so that calling them after their
+        batch has been revoked raises :exc:`RuntimeError`.
+        """
+        if token is None:
+            stored = func
+        else:
+            stored = token.magic_wrapper(func, magic_kind, magic_name)
+        self._record_magic_registration(magic_kind, magic_name, stored, token)
+        setattr(self.user_magics, magic_name, stored)
+
+    def _revoke_registrations(self, token):
+        """Withdraw all magic registrations owned by ``token``.
+
+        Earlier registrations that were shadowed by the revoked ones become
+        effective again; registrations from other sources are kept.
+        """
+        with registration_lock:
+            for (kind, magic_name), entries in self._magic_registrations.items():
+                removed = [e for e in entries if e.token is token]
+                if not removed:
+                    continue
+                kept = [e for e in entries if e.token is not token]
+                entries[:] = kept
+                if kept:
+                    self.magics[kind][magic_name] = kept[-1].stored
+                else:
+                    self.magics[kind].pop(magic_name, None)
+                self._resync_user_magic(magic_name, removed, kept)
+
+    def _resync_user_magic(self, magic_name, removed, kept):
+        """Update ``user_magics`` after registrations were revoked.
+
+        Only touches the attribute if it currently holds one of the revoked
+        callables, i.e. one we placed there ourselves.
+        """
+        current = getattr(self.user_magics, magic_name, None)
+        if current is None:
+            return
+        if not any(current is entry.stored for entry in removed):
+            return
+        if kept:
+            setattr(self.user_magics, magic_name, kept[-1].stored)
+        else:
+            try:
+                delattr(self.user_magics, magic_name)
+            except AttributeError:
+                pass
 
     def register_function(self, func, magic_kind="line", magic_name=None):
         """Expose a standalone function as magic function for IPython.
@@ -494,6 +583,12 @@ class MagicsManager(Configurable):
 
         In the latter case, the function will be called with `cell==None` when
         invoked as `%f`, and with cell as a string when invoked as `%%f`.
+
+        When called from a managed extension's load hook (see
+        :meth:`IPython.core.extensions.ExtensionManager.load_extension`), the
+        registration is captured and only takes effect, atomically with the
+        rest of the hook's registrations, once the hook returns successfully;
+        it is withdrawn again when the extension is unloaded.
 
         Parameters
         ----------
@@ -510,8 +605,11 @@ class MagicsManager(Configurable):
         # global table
         validate_type(magic_kind)
         magic_name = func.__name__ if magic_name is None else magic_name
-        setattr(self.user_magics, magic_name, func)
-        record_magic(self.magics, magic_kind, magic_name, func)
+        capture = current_registration_capture()
+        if capture is not None:
+            capture.capture_magic(self, func, magic_kind, magic_name)
+            return
+        self._apply_magic_registration(func, magic_kind, magic_name, None)
 
     def register_alias(
         self, alias_name, magic_name, magic_kind="line", magic_params=None
@@ -542,7 +640,7 @@ class MagicsManager(Configurable):
 
         alias = MagicAlias(self.shell, magic_name, magic_kind, magic_params)
         setattr(self.user_magics, alias_name, alias)
-        record_magic(self.magics, magic_kind, alias_name, alias)
+        self._record_magic_registration(magic_kind, alias_name, alias, None)
 
 
 # Key base class that provides the central functionality for magics.
